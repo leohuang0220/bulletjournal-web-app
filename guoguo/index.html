@@ -847,32 +847,53 @@ function wakeWindow(){
   const a=age(Date.now()); const m=a?a.months:0;
   if(m<1) return [35,60]; if(m<3) return [60,90]; if(m<5) return [75,120]; if(m<7) return [120,150]; if(m<10) return [150,210]; return [180,240];
 }
-/* 預測下一餐奶量：A＝前 5 天同時段（±90 分鐘）那一餐的平均；B＝（近 5 天平均每日總量 − 今天已喝）÷ 往常這時段之後還會喝的餐數；兩者平均，取 5 的倍數 */
-function predictAmt(at){
-  const now=Date.now(), lim=now+10*6e4;
-  const feeds=S.logs.filter(l=>(l.type==='bmilk'||l.type==='formula')&&+l.ml>0&&l.t<=lim).sort((a,b)=>a.t-b.t);
+/* 預測下一餐奶量（三個依據，依各自近 3 天的實際誤差自動加權）
+   A 同時段：前 5 天同一時段（±90 分）那一餐，近的日子權重高（3、2、1、1、1）
+   B 每日總量：（近 5 天加權平均每日總量 − 今天已喝）÷ 往常這時段之後還有幾餐
+   C 間隔：近 3 天每小時平均喝多少 ml × 距離上一餐的時間 */
+function feedMeals(){
+  const key=S.logs.length+'|'+(S.logs[0]&&S.logs[0].t);
+  if(feedMeals.k===key) return feedMeals.v;
+  const feeds=S.logs.filter(l=>(l.type==='bmilk'||l.type==='formula')&&+l.ml>0).sort((a,b)=>a.t-b.t);
   const meals=[]; feeds.forEach(l=>{const m=meals[meals.length-1]; if(m&&l.t-m.last<=40*6e4){m.ml+=+l.ml; m.last=l.t} else meals.push({t:l.t,last:l.t,ml:+l.ml})});
-  const d0=startOfDay(at), tod=at-d0, today0=startOfDay(now), slot=[], totals=[], after=[];
+  feedMeals.k=key; feedMeals.v=meals; return meals;
+}
+function amtParts(at, now, all){
+  const meals=all.filter(m=>m.t<now), prev=meals[meals.length-1]; if(!prev) return null;
+  const d0=startOfDay(at), tod=at-d0, today0=startOfDay(now), wt=[3,2,1,1,1];
+  let sw=0, sa=0, tw=0, ts=0, aw=0, as=0, n=0;
   for(let i=1;i<=5;i++){
-    const d=today0-i*DAY, dm=meals.filter(m=>m.t>=d&&m.t<d+DAY); if(dm.length<3) continue;
-    totals.push(dm.reduce((x,m)=>x+m.ml,0));
-    after.push(dm.filter(m=>m.t-d>=tod-30*6e4).length);
-    const c=d+tod, near=meals.filter(m=>Math.abs(m.t-c)<=90*6e4).sort((x,y)=>Math.abs(x.t-c)-Math.abs(y.t-c))[0];
-    if(near) slot.push(near.ml);
+    const d=today0-i*DAY, dm=meals.filter(m=>m.t>=d&&m.t<d+DAY); if(dm.length<3) continue; n++;
+    const w=wt[i-1]; tw+=w; ts+=w*dm.reduce((x,m)=>x+m.ml,0); aw+=w; as+=w*dm.filter(m=>m.t-d>=tod-30*6e4).length;
+    const c=d+tod, near=dm.filter(m=>Math.abs(m.t-c)<=90*6e4).sort((x,y)=>Math.abs(x.t-c)-Math.abs(y.t-c))[0];
+    if(near){sw+=w; sa+=w*near.ml}
   }
-  if(totals.length<2) return null;
-  const avg=a=>a.reduce((x,y)=>x+y,0)/a.length, T=avg(totals);
-  const A=slot.length>=2?avg(slot):null;
-  const used=meals.filter(m=>m.t>=d0&&m.t<Math.min(now,at)).reduce((x,m)=>x+m.ml,0);
-  const k=Math.max(1,Math.round(avg(after)));
+  if(n<2) return null;
+  const T=ts/tw, A=sw?sa/sw:null;
+  const used=meals.filter(m=>m.t>=d0).reduce((x,m)=>x+m.ml,0), k=Math.max(1,Math.round(as/aw));
   let B=Math.max(0,T-used)/k; if(A) B=Math.min(Math.max(B,A*.5),A*1.6);
-  const v=A!=null?(A+B)/2:B, r5=x=>Math.round(x/5)*5;
-  return {ml:Math.max(10,r5(v)), a:A!=null?r5(A):null, b:r5(B), T:r5(T), used, days:totals.length, slotDays:slot.length, k};
+  const win=meals.filter(m=>m.t>=now-3*DAY); let C=null;
+  if(win.length>=6){ const span=prev.last-win[0].t; if(span>12*36e5){ const rate=win.slice(0,-1).reduce((x,m)=>x+m.ml,0)/span; C=rate*Math.min(at-prev.last,8*36e5); if(A) C=Math.min(Math.max(C,A*.5),A*1.8) } }
+  return {A,B,C,T,used,k,gap:at-prev.last,n};
+}
+function predictAmt(at){
+  const now=Date.now(), all=feedMeals().filter(m=>m.t<=now+10*6e4), p=amtParts(at,now,all); if(!p) return null;
+  // 自我校正：拿近 3 天每一餐回測三個依據的誤差，誤差越小權重越高
+  const errs={A:[],B:[],C:[]}, back=all.filter(m=>m.t>=now-3*DAY&&m.t<now);
+  back.forEach(m=>{const q=amtParts(m.t,m.t-6e4,all); if(!q) return; ['A','B','C'].forEach(k=>{if(q[k]!=null) errs[k].push(Math.abs(q[k]-m.ml))})});
+  const mae=k=>errs[k].length>=4?errs[k].reduce((x,y)=>x+y,0)/errs[k].length:null;
+  let ws=0, vs=0; const used=[];
+  ['A','B','C'].forEach(k=>{ if(p[k]==null) return; const e=mae(k), w=1/Math.max(5,e==null?20:e); ws+=w; vs+=w*p[k]; used.push(k) });
+  const v=vs/ws, r5=x=>Math.round(x/5)*5;
+  // 合併後的回測誤差 → 顯示範圍
+  const comb=[]; back.forEach(m=>{const q=amtParts(m.t,m.t-6e4,all); if(!q) return; let a=0,b=0; ['A','B','C'].forEach(k=>{if(q[k]==null) return; const e=mae(k), w=1/Math.max(5,e==null?20:e); a+=w; b+=w*q[k]}); if(a) comb.push(Math.abs(b/a-m.ml))});
+  const err=comb.length>=4?comb.reduce((x,y)=>x+y,0)/comb.length:null, half=Math.max(10,Math.min(v*.25,err==null?v*.12:err));
+  return {ml:Math.max(10,r5(v)), lo:Math.max(10,r5(v-half)), hi:r5(v+half), a:p.A!=null?r5(p.A):null, b:r5(p.B), c:p.C!=null?r5(p.C):null, T:r5(p.T), used:p.used, gap:p.gap, err:err==null?null:Math.round(err), n:comb.length};
 }
 function predict(){
   const out=[], now=Date.now(), ok=l=>l.t<=now+10*6e4;
   const lf=S.logs.find(l=>FEEDS.includes(l.type)&&ok(l));
-  if(lf){const g=avgGap(FEEDS,48)||(+S.baby.interval||3)*36e5; out.push({type:'formula',label:'下一次餵奶',at:lf.t+g,from:lf.t,basis:avgGap(FEEDS,48)?'依近 48 小時平均間隔':'依設定的餵奶間隔',amt:predictAmt(lf.t+g)})}
+  if(lf){const g=avgGap(FEEDS,48)||(+S.baby.interval||3)*36e5; out.push({type:'formula',label:'下一次餵奶',at:lf.t+g,from:lf.t,basis:avgGap(FEEDS,48)?'依近 48 小時平均間隔':'依設定的餵奶間隔',amt:predictAmt(Math.max(lf.t+g,Date.now()))})}
   const lp=S.logs.find(l=>l.type==='pump'&&ok(l));
   if(lp){const pg=avgGap(['pump'],48); out.push({type:'pump',label:'下一次擠奶',at:lp.t+(pg||3*36e5),from:lp.t,basis:pg?'依近 48 小時平均間隔':'約每 3 小時一次'})}
   const sl=S.logs.find(l=>l.type==='sleep');
@@ -980,7 +1001,7 @@ function viewLog(){
       const pos=Math.min(100,Math.max(0,(now-p.from)/span*100)), a=(p.at-p.from)/span*100;
       const when=p.at2?`${hm(p.at)}–${hm(p.at2)}`:`約 ${hm(p.at)}`;
       const main=late?`<b class="num late">已過 ${rel(now-end)}</b>`:(now>=p.at?`<b class="num">現在</b>`:`<b class="num">${rel(p.at-now)}後</b>`);
-      const am=p.amt?`<div class="amtp">建議準備約 <b class="num">${p.amt.ml} ml</b><small>${[p.amt.a!=null?`前 ${p.amt.slotDays} 天同時段平均 ${p.amt.a}`:'',`依每日總量 ${p.amt.b}（平均每天 ${p.amt.T}、今天已喝 ${Math.round(p.amt.used)}）`].filter(Boolean).join('・')}</small></div>`:'';
+      const am=p.amt?`<div class="amtp">建議準備 <b class="num">${p.amt.hi} ml</b>（預估喝 ${p.amt.lo}～${p.amt.hi}）<small>${[p.amt.a!=null?`同時段 ${p.amt.a}`:'',`每日總量 ${p.amt.b}`,p.amt.c!=null?`間隔 ${dur(p.amt.gap)} → ${p.amt.c}`:''].filter(Boolean).join('・')}${p.amt.err!=null?`・近 3 天預測誤差約 ±${p.amt.err} ml`:''}</small></div>`:'';
       return `<div class="nx" style="--c:${cvar(p.type)}">${badge(p.type)}<div class="t">${p.label} · ${main}<small>${when}・${p.basis}</small>${am}
         <div class="bar"><i style="left:${a}%;right:0"></i><em style="left:${pos}%"></em></div></div></div>`;
     }).join('');
