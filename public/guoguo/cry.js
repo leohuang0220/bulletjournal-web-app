@@ -101,7 +101,7 @@ function cyQuick(k){
   const m=k==='hungry'?b('bmilk','瓶餵母乳')+b('formula','配方奶')+b('breast','母乳'):k==='diaper'?b('pee','尿尿')+b('poop','便便'):'';
   return m?`<div class="pills">${m}</div>`:'';
 }
-async function cySave(actual){
+async function cySave(actual){ if(!await waitBoot()) return;
   const rec={t:cy.ctx.c.now,x:cy.x,p:cy.p,actual,v:1,by:S.uid||null};
   if(S.mode==='db'){ try{ await famRef.collection('cry').add(rec) }catch(e){writeErr(e);return} }
   else { S.cry=[{id:'c'+Date.now(),...rec},...S.cry]; ls('bl_cry',S.cry) }

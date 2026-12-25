@@ -1,28 +1,35 @@
-// 果果日記離線快取：頁面與圖示先存；資料由 Firebase 自己離線同步
-const CACHE = 'guoguo-v49';
-const CORE = ['./', './index.html', './config.js', './money.js', './cry.js', './app.webmanifest', './icons/h-icon-192.png', './icons/h-icon-512.png', './icons/h-apple-touch-icon.png', './icons/face.jpg'];
+// 果果日記離線快取：頁面、程式、圖示先存在手機，開啟時直接用，不等網路；資料由 Firebase 自己離線同步
+// ★ 每次改 index.html / money.js / cry.js 都要把 CACHE 版號加一，手機才會抓新版
+const CACHE = 'guoguo-v50';
+const STATIC = 'guoguo-static-1'; // 內容不會變的大檔（Firebase 套件、字型），換版時保留
+const FB = ['app', 'auth', 'firestore'].map(n => `./vendor/firebase-10.12.5/firebase-${n}-compat.js`);
+const CORE = ['./', './index.html', './config.js', './money.js', './cry.js', './app.webmanifest', './icons/h-icon-192.png', './icons/h-apple-touch-icon.png', './icons/face.jpg'];
 self.addEventListener('install', e => {
-  e.waitUntil(caches.open(CACHE).then(c => c.addAll(CORE)).then(() => self.skipWaiting()));
+  e.waitUntil((async () => {
+    await (await caches.open(CACHE)).addAll(CORE.map(u => new Request(u, { cache: 'reload' })));
+    const st = await caches.open(STATIC);
+    await Promise.all(FB.map(async u => { if (!await st.match(u)) await st.add(u); }));
+    await self.skipWaiting();
+  })());
 });
 self.addEventListener('activate', e => {
-  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
+  e.waitUntil(caches.keys().then(ks => Promise.all(ks.filter(k => /^guoguo-v\d+$/.test(k) && k !== CACHE).map(k => caches.delete(k)))).then(() => self.clients.claim()));
 });
+const save = (name, key, r) => { if (r && (r.ok || r.type === 'opaque')) { const c = r.clone(); caches.open(name).then(x => x.put(key, c)); } return r; };
 self.addEventListener('fetch', e => {
   const req = e.request;
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   const sameOrigin = url.origin === location.origin;
-  const isStatic = ['fonts.googleapis.com', 'fonts.gstatic.com', 'www.gstatic.com'].includes(url.hostname);
-  if (!sameOrigin && !isStatic) return; // Firebase / Gemini 走網路
-  if (req.mode === 'navigate' || url.pathname.endsWith('/config.js') || url.pathname.endsWith('/money.js') || url.pathname.endsWith('/cry.js') || url.pathname.endsWith('.webmanifest')) {
-    e.respondWith(fetch(req).then(r => { const c = r.clone(); caches.open(CACHE).then(x => x.put(req.mode === 'navigate' ? './index.html' : req, c)); return r; })
-      .catch(() => caches.match(req.mode === 'navigate' ? './index.html' : req)));
+  if (!sameOrigin && !['fonts.googleapis.com', 'fonts.gstatic.com', 'www.gstatic.com'].includes(url.hostname)) return; // Firebase / Gemini 走網路
+  // 套件與字型：存過就不再下載
+  if (!sameOrigin || url.pathname.includes('/vendor/')) {
+    e.respondWith(caches.open(STATIC).then(c => c.match(req)).then(hit => hit || fetch(req).then(r => save(STATIC, req, r))));
     return;
   }
-  e.respondWith(caches.match(req).then(hit => {
-    const net = fetch(req).then(r => { if (r && (r.ok || r.type === 'opaque')) { const c = r.clone(); caches.open(CACHE).then(x => x.put(req, c)); } return r; }).catch(() => hit);
-    return hit || net;
-  }));
+  // 頁面與程式：先用存好的同一版，沒有才上網
+  const key = req.mode === 'navigate' ? './index.html' : req;
+  e.respondWith(caches.open(CACHE).then(c => c.match(key)).then(hit => hit || fetch(req).then(r => save(CACHE, key, r))));
 });
 
 // 背景定期檢查疫苗／健檢提醒（Android Chrome 已安裝的 App；頻率由瀏覽器決定）
