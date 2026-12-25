@@ -12,7 +12,8 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="果果日記">
 <link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600&family=Huninn&display=swap">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Fredoka:wght@400;500;600&family=Huninn&display=swap" media="print" onload="this.media='all'">
 <style>
 /* 版型：手機單頁 App。粉色頂欄 + 今日摘要 + 時間軸，底部快速記錄列與分頁列。草莓牛奶粉為主，各記錄類型各有一色。 */
 :root{
@@ -529,9 +530,6 @@ body{transition:background-color .3s}
 <nav class="tabs" aria-label="分頁"><div class="tabs-in" id="tabs" role="tablist"></div></nav>
 <div id="modal"></div>
 
-<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-app-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-auth-compat.js"></script>
-<script src="https://www.gstatic.com/firebasejs/10.12.5/firebase-firestore-compat.js"></script>
 <script src="config.js"></script>
 <script>
 /* ───────── constants ───────── */
@@ -646,29 +644,38 @@ function dateLabel(t){const d=new Date(t);return `${d.getMonth()+1}月${d.getDat
 */
 let fb=null, famRef=null, me=null, subs=[];
 function fbReady(){ return !!(window.firebase && window.FIREBASE_CONFIG && window.FIREBASE_CONFIG.apiKey) }
-async function initStore(){
-  // 設定了雲端、但 Google 的雲端套件還沒載入（第一次安裝／網路不穩）：不要退回空白的單機模式
-  if(window.FIREBASE_CONFIG&&window.FIREBASE_CONFIG.apiKey&&!window.firebase){
-    showGate('loading');
-    for(let i=0;i<20&&!window.firebase;i++) await new Promise(r=>setTimeout(r,500));
-    if(!window.firebase){ showGate('offline'); return }
+// 雲端套件放在自己的網站（Service Worker 會存起來），失敗才改向 Google 下載
+function loadScript(src){ return new Promise((ok,no)=>{const e=document.createElement('script');e.src=src;e.onload=ok;e.onerror=no;document.head.appendChild(e)}) }
+async function loadFirebase(){
+  for(const n of ['app','auth','firestore']){
+    try{ await loadScript(`vendor/firebase-10.12.5/firebase-${n}-compat.js`) }
+    catch(e){ await loadScript(`https://www.gstatic.com/firebasejs/10.12.5/firebase-${n}-compat.js`) }
   }
+}
+// 開啟初期（還在連線）就按儲存：等連上再寫入，不會寫丟
+let bootDone; const bootReady=new Promise(r=>bootDone=r);
+async function waitBoot(){ if(!S.booting) return true; toast('正在連線，連上後自動儲存'); await Promise.race([bootReady,new Promise(r=>setTimeout(r,20000))]); if(S.mode==='db') return true; toast('還沒連上雲端，這筆沒有儲存，請稍後再按一次'); return false }
+let _rs=0; function renderSoon(){ if(_rs) return; _rs=setTimeout(()=>{_rs=0;render()},30) } // 多筆資料同時到，只重畫一次
+async function initStore(){
+  const cloud=window.FIREBASE_CONFIG&&window.FIREBASE_CONFIG.apiKey, c=cloud?ls('bl_cache'):null;
+  if(c&&c.fid){ // 先用上次的畫面，不等網路、也不等雲端套件
+    S.logs=c.logs||[]; S.growth=c.growth||[]; S.baby={...S.baby,...(c.baby||{})}; S.care={ov:{},own:{},...(c.care||{})}; S.names=c.names||{};
+    S.ready=true; S.babyLoaded=true; S.booting=true; render();
+    await new Promise(r=>setTimeout(r,60)); // 讓畫面先出來
+  } else if(cloud) showGate('loading');
+  // 設定了雲端、但套件載不到（第一次安裝／網路不穩）：不要退回空白的單機模式
+  if(cloud&&!window.firebase){ try{ await loadFirebase() }catch(e){} if(!window.firebase||!firebase.firestore){ showGate('offline'); return } }
   if(!fbReady()){ // not configured yet: work on this device only
     S.mode='local'; S.logs = ls('bl_logs')||[]; S.growth = ls('bl_growth')||[]; S.moments = ls('bl_moments')||[]; S.insights = ls('bl_insights')||[]; S.evHist = ls('bl_sleepev')||[]; S.dpMeta = ls('bl_diaper')||{}; S.baby = {...S.baby,...(ls('bl_baby')||{})}; S.care={ov:{},own:{},...(ls('bl_care')||{})}; moneyLocal(); window.cryAttach&&cryAttach(); setTimeout(()=>{syncReminderCache();notifyDue()},500); S.ready=true; S.babyLoaded=true;
     S.noCloud=true; maybeOnboard(); render(); return;
   }
-  const c=ls('bl_cache');
-  if(c&&c.fid){ // 先用上次的畫面，不等網路
-    S.logs=c.logs||[]; S.growth=c.growth||[]; S.baby={...S.baby,...(c.baby||{})}; S.care={ov:{},own:{},...(c.care||{})}; S.names=c.names||{};
-    S.ready=true; S.babyLoaded=true; S.booting=true; render();
-  } else showGate('loading');
   fb = firebase.initializeApp(window.FIREBASE_CONFIG);
   try{ await firebase.auth().setPersistence(firebase.auth.Auth.Persistence.LOCAL) }catch(e){}
   try{ await firebase.firestore().enablePersistence({synchronizeTabs:true}) }catch(e){}
   firebase.auth().getRedirectResult().catch(e=>{ if(e&&e.code) gateMsg(authMsg(e)) });
   firebase.auth().onAuthStateChanged(async u=>{
     subs.forEach(f=>f()); subs=[]; famRef=null;
-    if(!u){ me=null; S.booting=false; ls('bl_cache',null); showGate('login'); return }
+    if(!u){ me=null; S.booting=false; bootDone(); ls('bl_cache',null); showGate('login'); return }
     me=u; S.uid=u.uid;
     const cc=ls('bl_cache');
     if(cc&&cc.fid&&cc.uid===u.uid){ attachFamily(firebase.firestore().collection('families').doc(cc.fid),true); return }
@@ -697,34 +704,37 @@ async function createFamily(){
 }
 let _cacheT=0;
 function saveCache(){ clearTimeout(_cacheT); _cacheT=setTimeout(()=>{ if(S.mode!=='db'||!famRef||!S.uid) return;
-  const cut=startOfDay(Date.now())-2*DAY;
-  ls('bl_cache',{fid:famRef.id,uid:S.uid,baby:S.baby,care:S.care,growth:S.growth,names:S.names,logs:S.logs.filter(l=>l.t>=cut||(l.type==='sleep'&&!l.end)).slice(0,300).map(l=>{const {photos,...r}=l;return photos?{...r,photos:photos.filter(p=>!String(p).startsWith('data:'))}:r})});
+  const cut=startOfDay(Date.now())-7*DAY;
+  ls('bl_cache',{fid:famRef.id,uid:S.uid,baby:S.baby,care:S.care,growth:S.growth,names:S.names,logs:S.logs.filter(l=>l.t>=cut||(l.type==='sleep'&&!l.end)).slice(0,600).map(l=>{const {photos,...r}=l;return photos?{...r,photos:photos.filter(p=>!String(p).startsWith('data:'))}:r})});
  },800) }
 function attachFamily(ref,fromCache){
-  famRef=ref; S.mode='db'; S.booting=false; hideGate();
+  famRef=ref; S.mode='db'; S.booting=false; bootDone(); hideGate();
   db={collection:p=>famRef.collection(p), doc:p=>{const [c,d]=p.split('/');return famRef.collection(c).doc(d)}};
   const fsErr=e=>{console.warn(e); if(e&&e.code==='permission-denied'){toast('你已不在這本日記的成員名單中');}};
   S.famDiag={st:'wait'};
   subs.push(famRef.onSnapshot(s=>{ if(!s.exists&&s.metadata.fromCache) return; saveCache(); const d=s.data()||{}; S.fam=d; S.famDiag={st:s.exists?'ok':'missing',cache:s.metadata.fromCache,keys:Object.keys(d).length,em:(d.emails||[]).length}; S.names=d.members||{};
     if(me&&s.exists&&!(d.members||{})[me.uid]) famRef.update({['members.'+me.uid]:me.displayName||me.email}).catch(()=>{});
     if(s.exists&&!s.metadata.fromCache) famBackup(d);
-    if(!document.querySelector('.scrim')) render() },e=>{ S.famDiag={st:'err',code:e&&(e.code||e.message)}; if(!document.querySelector('.scrim')) render(); if(fromCache&&e&&e.code==='permission-denied'){ ls('bl_cache',null); subs.forEach(f=>f()); subs=[]; famRef=null; S.mode=undefined; showGate('loading'); findFamily(); return } fsErr(e) }));
-  subs.push(db.collection('logs').where('t','>=',since).orderBy('t','desc').limit(1000).onSnapshot(snap=>{
-    S.logs = snap.docs.map(d=>({id:d.id,...d.data()})); S.ready=true; if(!snap.metadata.fromCache){S.logsLoaded=true; maybeOnboard()} render(); saveCache(); },fsErr));
-  subs.push(db.collection('growth').orderBy('d').onSnapshot(snap=>{S.growth=snap.docs.map(d=>({id:d.id,...d.data()}));render()},fsErr));
-  subs.push(db.doc('meta/push').onSnapshot(s=>{ S.pushKey=s.exists?s.data().publicKey:''; S.pushLast=s.exists?s.data().lastSummary:null; if(S.tab==='set'&&!document.querySelector('.scrim')) render() },()=>{}));
-  subs.push(db.doc('meta/diaper').onSnapshot(s=>{ S.dpMeta=s.exists?s.data():{}; if(S.tab==='sum'&&!document.querySelector('.scrim')) render() },()=>{}));
-  subs.push(db.doc('meta/remind').onSnapshot(s=>{ S.remind=s.exists?s.data():null; if(S.tab==='grow'&&S.careView==='care'&&!document.querySelector('.scrim')) render() },()=>{}));
-  subs.push(db.doc('meta/care').onSnapshot(s=>{ S.care={ov:{},own:{},...(s.exists?s.data():{})}; syncReminderCache(); notifyDue(); if(!document.querySelector('.scrim')) render() },fsErr));
-  subs.push(db.doc('meta/baby').onSnapshot(s=>{ if(!s.exists&&s.metadata.fromCache) return; /* 手機上還沒有資料時，等雲端回覆，不要當成新寶寶 */ if(s.exists) S.baby={...S.baby,...s.data()}; S.babyMissing=!s.exists; S.babyLoaded=true; saveCache(); maybeOnboard(); render() },e=>{fsErr(e);S.babyLoaded=true}));
-  subs.push(db.collection('sleepev').orderBy('t','desc').limit(60).onSnapshot(snap=>{S.evHist=snap.docs.map(d=>({id:d.id,...d.data()}));if(S.tab==='sum'&&S.sumMode==='evsleep'&&!document.querySelector('.scrim'))render()},()=>{}));
-  subs.push(db.collection('insights').orderBy('t','desc').limit(30).onSnapshot(snap=>{S.insights=snap.docs.map(d=>({id:d.id,...d.data()}));if(S.tab==='sum'&&!document.querySelector('.scrim'))render()},fsErr));
+    if(!document.querySelector('.scrim')) renderSoon() },e=>{ S.famDiag={st:'err',code:e&&(e.code||e.message)}; if(!document.querySelector('.scrim')) renderSoon(); if(fromCache&&e&&e.code==='permission-denied'){ ls('bl_cache',null); subs.forEach(f=>f()); subs=[]; famRef=null; S.mode=undefined; showGate('loading'); findFamily(); return } fsErr(e) }));
+  subs.push(db.collection('logs').where('t','>=',since).orderBy('t','desc').limit(1000).onSnapshot(snap=>{ if(snap.metadata.fromCache&&snap.empty&&S.logs.length) return; // 手機資料庫還是空的：保留上次畫面，等雲端回覆
+    S.logs = snap.docs.map(d=>({id:d.id,...d.data()})); S.ready=true; if(!snap.metadata.fromCache){S.logsLoaded=true; maybeOnboard()} renderSoon(); saveCache(); },fsErr));
+  subs.push(db.collection('growth').orderBy('d').onSnapshot(snap=>{S.growth=snap.docs.map(d=>({id:d.id,...d.data()}));renderSoon()},fsErr));
+  subs.push(db.doc('meta/push').onSnapshot(s=>{ S.pushKey=s.exists?s.data().publicKey:''; S.pushLast=s.exists?s.data().lastSummary:null; if(S.tab==='set'&&!document.querySelector('.scrim')) renderSoon() },()=>{}));
+  subs.push(db.doc('meta/diaper').onSnapshot(s=>{ S.dpMeta=s.exists?s.data():{}; if(S.tab==='sum'&&!document.querySelector('.scrim')) renderSoon() },()=>{}));
+  subs.push(db.doc('meta/remind').onSnapshot(s=>{ S.remind=s.exists?s.data():null; if(S.tab==='grow'&&S.careView==='care'&&!document.querySelector('.scrim')) renderSoon() },()=>{}));
+  subs.push(db.doc('meta/care').onSnapshot(s=>{ S.care={ov:{},own:{},...(s.exists?s.data():{})}; syncReminderCache(); notifyDue(); if(!document.querySelector('.scrim')) renderSoon() },fsErr));
+  subs.push(db.doc('meta/baby').onSnapshot(s=>{ if(!s.exists&&s.metadata.fromCache) return; /* 手機上還沒有資料時，等雲端回覆，不要當成新寶寶 */ if(s.exists) S.baby={...S.baby,...s.data()}; S.babyMissing=!s.exists; S.babyLoaded=true; saveCache(); maybeOnboard(); renderSoon() },e=>{fsErr(e);S.babyLoaded=true}));
+  // 第一畫面用不到的（花費、分析紀錄、哭聲紀錄）晚一點再抓，先讓喝奶紀錄出來
+  setTimeout(()=>{ if(famRef!==ref) return;
+  subs.push(db.collection('sleepev').orderBy('t','desc').limit(60).onSnapshot(snap=>{S.evHist=snap.docs.map(d=>({id:d.id,...d.data()}));if(S.tab==='sum'&&S.sumMode==='evsleep'&&!document.querySelector('.scrim'))renderSoon()},()=>{}));
+  subs.push(db.collection('insights').orderBy('t','desc').limit(30).onSnapshot(snap=>{S.insights=snap.docs.map(d=>({id:d.id,...d.data()}));if(S.tab==='sum'&&!document.querySelector('.scrim'))renderSoon()},fsErr));
   moneyAttach(); window.cryAttach&&cryAttach();
+  },S.tab==='money'?0:1500);
   assetsCap={
     async upload(blob){ const d=await blobToData(blob); const r=famRef.collection('photos').doc(); await r.set({d,t:Date.now()}); PHOTOS[r.id]=d; return {id:r.id} },
     async delete(id){ await famRef.collection('photos').doc(id).delete(); delete PHOTOS[id] }
   };
-  render();
+  renderSoon();
 }
 function blobToData(b){return new Promise(r=>{const fr=new FileReader();fr.onload=()=>r(fr.result);fr.readAsDataURL(b)})}
 const PHOTOS={}, PH_LOADING={};
@@ -768,33 +778,33 @@ function writeErr(e){
   else if(e && e.code==='quota_exceeded') toast('記錄空間已滿，請先匯出並刪除舊資料');
   else toast('儲存失敗，請稍後再試');
 }
-async function saveLog(rec){
+async function saveLog(rec){ if(!await waitBoot()) return false;
   const {id,...data}=rec; if(S.uid && !data.by) data.by=S.uid;
   if(S.mode==='db'){ try{ id? await db.collection('logs').doc(id).set(data) : await db.collection('logs').add(data) }catch(e){writeErr(e);return false} }
   else { if(id){S.logs=S.logs.map(l=>l.id===id?{id,...data}:l)} else S.logs.push({id:'l'+Date.now()+Math.random().toString(36).slice(2,6),...data});
     S.logs.sort((a,b)=>b.t-a.t); ls('bl_logs',S.logs); render() }
   return true;
 }
-async function delLog(id){
+async function delLog(id){ if(!await waitBoot()) return;
   if(S.mode==='db'){ try{ await db.collection('logs').doc(id).delete() }catch(e){writeErr(e)} }
   else { S.logs=S.logs.filter(l=>l.id!==id); ls('bl_logs',S.logs); render() }
 }
-async function saveGrowth(g){
+async function saveGrowth(g){ if(!await waitBoot()) return;
   const {id,...data}=g;
   if(S.mode==='db'){ try{ id? await db.collection('growth').doc(id).set(data) : await db.collection('growth').add(data) }catch(e){writeErr(e);return} }
   else { if(id) S.growth=S.growth.map(x=>x.id===id?{id,...data}:x); else S.growth.push({id:'g'+Date.now(),...data}); S.growth.sort((a,b)=>a.d<b.d?-1:1); ls('bl_growth',S.growth); render() }
 }
-async function delGrowth(id){
+async function delGrowth(id){ if(!await waitBoot()) return;
   if(S.mode==='db'){ try{ await db.collection('growth').doc(id).delete() }catch(e){writeErr(e)} }
   else { S.growth=S.growth.filter(x=>x.id!==id); ls('bl_growth',S.growth); render() }
 }
-async function saveMoment(m){
+async function saveMoment(m){ if(!await waitBoot()) return false;
   const {id,...data}=m; if(S.uid && !data.by) data.by=S.uid;
   if(S.mode==='db'){ try{ id? await db.collection('moments').doc(id).set(data) : await db.collection('moments').add(data) }catch(e){writeErr(e);return false} }
   else { if(id) S.moments=S.moments.map(x=>x.id===id?{id,...data}:x); else S.moments.unshift({id:'m'+Date.now(),...data}); S.moments.sort((a,b)=>b.t-a.t); ls('bl_moments',S.moments) }
   return true;
 }
-async function delMoment(m){
+async function delMoment(m){ if(!await waitBoot()) return;
   if(S.mode==='db'){ try{ await db.collection('moments').doc(m.id).delete() }catch(e){writeErr(e);return}
     if(assetsCap) for(const p of (m.photos||[])){ try{ await assetsCap.delete(p) }catch(e){} } }
   else { S.moments=S.moments.filter(x=>x.id!==m.id); ls('bl_moments',S.moments) }
@@ -903,7 +913,7 @@ function predict(){
   return out;
 }
 function rel(ms){const m=Math.round(Math.abs(ms)/6e4);if(m<1)return '剛剛';return dur(Math.abs(ms))}
-async function saveBaby(b){
+async function saveBaby(b){ if(!await waitBoot()) return;
   S.baby={...S.baby,...b};
   if(S.mode==='db'){ try{ await db.doc('meta/baby').set(b,{merge:true}) }catch(e){writeErr(e)} } else ls('bl_baby',S.baby);
   render();
@@ -1736,7 +1746,7 @@ function careDue(){ // 今天要提醒的（提前 N 天到當天，未完成）
   return careItems().filter(x=>!x.done).map(x=>({...x,left:dayDiff(x.date,today)})).filter(x=>x.left<=x.remind && x.left>=-14);
 }
 function leftTxt(n){return n>1?`還有 ${n} 天`:n===1?'明天':n===0?'今天':`已過 ${-n} 天`}
-async function saveCare(){
+async function saveCare(){ if(!await waitBoot()) return;
   if(S.mode==='db'){ try{ await db.doc('meta/care').set(S.care) }catch(e){writeErr(e)} } else ls('bl_care',S.care);
   syncReminderCache(); render();
 }
@@ -2144,9 +2154,11 @@ function openGrowth(g){
 }
 
 /* ───────── events ───────── */
+// 連線中只開放「記錄」頁新增；提醒、花費、設定要等雲端最新內容，避免舊資料蓋掉另一支手機的修改
+document.addEventListener('click',e=>{ if(S.booting&&S.tab!=='log'&&e.target.closest('[data-act]')){ e.stopPropagation(); e.preventDefault(); toast('正在連線，請稍等一下') } },true);
 document.addEventListener('click',async e=>{
   const tabB=e.target.closest('[data-tab]'); if(tabB){S.tab=tabB.dataset.tab;render();window.scrollTo(0,0);return}
-  const nw=e.target.closest('[data-new]'); if(nw){ if(S.booting){toast('正在連線，請稍等一下');return} if(S.readOnly){toast('你目前只能查看');return} openSheet(nw.dataset.new); return}
+  const nw=e.target.closest('[data-new]'); if(nw){ if(S.readOnly){toast('你目前只能查看');return} openSheet(nw.dataset.new); return}
   const sm=e.target.closest('[data-sum]'); if(sm){S.sumMode=sm.dataset.sum;render();return}
   const gm=e.target.closest('[data-g]'); if(gm){S.gMode=gm.dataset.g;render();return}
   const al=e.target.closest('[data-alarm]'); if(al){const t=timer();t.alarm=+al.dataset.alarm;t.rang={};setTimer(t);syncFields();drawSheet();return}
@@ -2271,10 +2283,15 @@ document.addEventListener('keydown',e=>{if(e.key==='Escape'&&document.querySelec
 
 if(location.hash==='#care'){S.tab='grow';S.careView='care'}
 if(location.hash==='#money'){S.tab='money'}
-window.addEventListener('DOMContentLoaded',()=>{render();initStore()});
-if('serviceWorker' in navigator) window.addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));
+if('serviceWorker' in navigator){
+  window.addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}));
+  // 開啟時先用手機裡存的版本；背景抓到新版後，剛開啟且還沒操作就自動換新，否則下次開啟生效
+  if(navigator.serviceWorker.controller){ let touched=false; const t0=Date.now(); addEventListener('pointerdown',()=>touched=true,{capture:true});
+    navigator.serviceWorker.addEventListener('controllerchange',()=>{ if(!touched&&!document.querySelector('.scrim')&&Date.now()-t0<15000) location.reload(); else toast('有新版本，下次打開 App 就會更新') }) }
+}
 </script>
 <script src="money.js"></script>
 <script src="cry.js"></script>
+<script>render();initStore();</script>
 </body>
 </html>
